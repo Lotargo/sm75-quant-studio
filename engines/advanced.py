@@ -1,0 +1,58 @@
+"""Isolated CUDA and safetensors converters, called by the studio dispatcher."""
+
+import json
+import sys
+from pathlib import Path
+
+
+def convert(src, dst, arch, key, scaled, scratch):
+    if not __debug__:
+        raise RuntimeError("Enable Python assertions")
+    if key == "repack":
+        from repack_q8cr import repack
+
+        print(json.dumps(repack(src, dst)))
+    elif key == "encoder":
+        import runpy
+
+        sys.argv = ["convert_encoder.py", str(src), str(dst)]
+        runpy.run_path(
+            str(Path(__file__).with_name("convert_encoder.py")), run_name="__main__"
+        )
+    elif arch in ("krea2", "wan"):
+        import torch
+
+        torch.set_num_threads(4)
+        from quantize import convert
+
+        print(json.dumps(convert(src, dst, arch, key, "cuda", scaled_fp8=scaled)))
+    elif key == "tq":
+        from convert_cr import BASE, sha
+        from gyro_2507 import encode, pack
+
+        for f in json.loads((BASE / "profiles/verification.json").read_text())[
+            "shards"
+        ]:
+            if sha(src / f["file"]) != f["sha256"]:
+                raise ValueError("BF16 shard mismatch")
+        parts = scratch / "parts"
+        encode(src, parts)
+        pack(src, parts, scratch / "dense.gguf", dst)
+    else:
+        import convert_cr
+
+        if key == "tqcr":
+            import convert_tq
+
+            attn = scratch / "attention.safetensors"
+            convert_cr.convert(src, attn)
+            convert_tq.convert(src / "model.safetensors", attn, dst, scratch / "parts")
+        elif key in ("int8", "w4a4"):
+            convert_cr.convert(src, dst, key == "w4a4")
+        else:
+            raise ValueError(key)
+
+
+if __name__ == "__main__":
+    source, target, architecture, mode, flag, tmp = sys.argv[1:]
+    convert(Path(source), Path(target), architecture, mode, flag == "1", Path(tmp))

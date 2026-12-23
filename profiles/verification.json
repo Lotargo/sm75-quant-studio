@@ -1,0 +1,48 @@
+{
+  "model": "Qwen3-4B-Instruct-2507",
+  "source": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507/tree/cdbee75f17c01a7cc42f958dc650907174af0554",
+  "shards": [
+    {
+      "file": "model-00001-of-00003.safetensors",
+      "bytes": 3957900840,
+      "sha256": "75311d91bb08cf0b882913da464a1e722a31fb44db35208663487efb7a3d8ed6"
+    },
+    {
+      "file": "model-00002-of-00003.safetensors",
+      "bytes": 3987450520,
+      "sha256": "0b48adbb1f60e901153d91907ba11ce63bd4b8b584482e730f48808d055dfba1"
+    },
+    {
+      "file": "model-00003-of-00003.safetensors",
+      "bytes": 99630640,
+      "sha256": "7dd39ccca5e4de123c74c14af44c9bf2eb75df33b4614382af0134528e060d5d"
+    }
+  ],
+  "llama_cpp": "a8c760a84ee9d7b03c67db474e3a5a96582e0760",
+  "profile": "qwen3-dense-v1",
+  "reference_gguf": {
+    "file": "Qwen3-4B-Instruct-2507-dense.gguf",
+    "bytes": 3159909440,
+    "sha256": "ca5d149002463bb3101ffecdf76f2e384db2c175c9cc3fbe8452a13a950a3357"
+  },
+  "counts": {
+    "F32": 145,
+    "Q6_K": 1,
+    "Q5_K": 216,
+    "Q8_0": 36
+  },
+  "runs": {
+    "python": {
+      "threads": 6,
+      "seconds": 88.33,
+      "library_sha256": "984e6ca03a7cd189b81c4f204f503baf8e0ebf59a4a3b3207672071ead85807a",
+      "sha256": "ca5d149002463bb3101ffecdf76f2e384db2c175c9cc3fbe8452a13a950a3357"
+    },
+    "windows_x64": {
+      "threads": 6,
+      "seconds": 77.73,
+      "library_sha256": "3a96d525011c3a64a5cfadad104f33298e46af5d472000b8cda5588465b898be",
+      "sha256": "ca5d149002463bb3101ffecdf76f2e384db2c175c9cc3fbe8452a13a950a3357"
+    }
+  }
+}

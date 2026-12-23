@@ -1,0 +1,23 @@
+{
+  "name": "qwen3-dense-v1",
+  "architecture": "qwen3",
+  "description": "Dense Qwen3. Shared-layer precision map derived from the Gyro-S v1 GGUF header. No routed experts or trellis encoding.",
+  "reference": "https://huggingface.co/agentionai/Qwen3.8-Flash-Next-Gyro-GGUF/tree/1ada08422e404aca51ab9df665f089f34c419c6b",
+  "general_file_type": 16,
+  "types": {
+    "token_embd": "Q6_K",
+    "output": "Q6_K",
+    "output_norm": "F32",
+    "attn_q": "Q5_K",
+    "attn_k": "Q5_K",
+    "attn_v": "Q5_K",
+    "attn_output": "Q5_K",
+    "attn_norm": "F32",
+    "attn_q_norm": "F32",
+    "attn_k_norm": "F32",
+    "ffn_gate": "Q5_K",
+    "ffn_up": "Q5_K",
+    "ffn_down": "Q8_0",
+    "ffn_norm": "F32"
+  }
+}

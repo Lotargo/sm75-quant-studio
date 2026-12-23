@@ -1,0 +1,17 @@
+/.venv/
+/work/
+/dist/
+/build/
+/vendor/
+__pycache__/
+.ruff_cache/
+*.pyc
+*.gguf
+*.safetensors
+*.dll
+*.pyd
+*.exe
+*.bin
+*.log
+*.spec
+.env*
