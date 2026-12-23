@@ -484,7 +484,7 @@ class Studio(QWidget):
         self.values[4].setText(md.runtime)
         self.values[5].setText(
             gib(m.exact)
-            if k == "dense" and self.profile == dense.PROFILE
+            if k == "q4dense" or (k == "dense" and self.profile == dense.PROFILE)
             else "После записи"
         )
         self.out.setText(str(m.output(k)))
@@ -516,6 +516,8 @@ class Studio(QWidget):
             self.say(str(e))
             return
         msg = "Готово к конвертации"
+        if k == "q4dense":
+            msg = "Дополнительный GGUF для Strata · требуется основной файл модели"
         if k == "w4a4" and self.model.arch == "qwen3":
             msg = "W4A4 на Qwen3 прошёл только 1 из 12 тестов"
         if k in ("q8_0", "q5_k_m") and self.model.path.is_dir():
@@ -524,6 +526,9 @@ class Studio(QWidget):
         self.action.setEnabled(True)
 
     def saving(self, size):
+        if self.key() == "q4dense":
+            self.reduction.hide()
+            return
         self.reduction.setVisible(0 < size < self.model.size)
         if size:
             self.reduction.setText(
@@ -631,7 +636,11 @@ class Studio(QWidget):
             self.values[5].setText(gib(self.dest.stat().st_size))
             self.saving(self.dest.stat().st_size)
             self.folder = self.dest.parent
-            self.say("Модель и отчёт сохранены")
+            self.say(
+                "Дополнение Strata и отчёт сохранены"
+                if self.key() == "q4dense"
+                else "Модель и отчёт сохранены"
+            )
             self.action.setText("Открыть папку")
             self.action.setIcon(icon("folder", "#18220d"))
         else:

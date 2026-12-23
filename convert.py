@@ -15,12 +15,14 @@ from engines import dense
 
 
 def needs_python(m, key):
-    return key != "dense" and (key not in ("q8_0", "q5_k_m") or m.path.is_dir())
+    return key not in ("dense", "q4dense") and (
+        key not in ("q8_0", "q5_k_m") or m.path.is_dir()
+    )
 
 
 def requirements(m, key, home=ROOT):
     req = []
-    if key in ("dense", "tq"):
+    if key in ("dense", "q4dense", "tq"):
         req.append(GGML)
     if key in ("q8_0", "q5_k_m"):
         req.append(NATIVE / "llama-quantize.exe")
@@ -70,6 +72,11 @@ def run(args, log):
 def materialize(m, key, dst, tmp, home, threads, log, profile):
     os.environ["SM75_HOME"] = str(home)
     src = m.path
+    if key == "q4dense":
+        from engines.qwen4_dense import build
+
+        build(src, src.parent / "mixed", dst, GGML)
+        return
     py = home / "work/runtime/Scripts/python.exe"
     if key in ("dense", "tq"):
         target = dst if key == "dense" else tmp / "dense.gguf"
@@ -137,7 +144,12 @@ def validate_output(m, key, dst, home):
         "Нужна среда конвертации. См. «Настройки». "
         + ", ".join(p.name for p in missing),
     )
-    estimate = m.exact if key == "dense" else 0
+    if key == "q4dense":
+        check(
+            (m.path.parent / "mixed/bf16.json").is_file(),
+            "Нужна папка mixed с исходными BF16. См. README.",
+        )
+    estimate = m.exact if key in ("dense", "q4dense") else 0
     if key in ("q5_k_m", "q8_0") and m.path.is_dir():
         estimate = int(m.size * 1.35)
     if key in ("tq", "tqcr"):
@@ -170,9 +182,11 @@ def convert(
     materialize(m, key, staged, tmp, home, threads, log, profile)
     print("Проверка результата…", flush=True)
     check(staged.is_file() and staged.stat().st_size > 8, "Нет выходного файла")
-    if key == "dense":
+    if key in ("dense", "q4dense"):
         details = dense.load(staged.with_suffix(".json"))
         details["output"] = dst.name
+        if key == "q4dense":
+            details["sha256"] = details["overlay_sha256"]
     else:
         if staged.suffix == ".gguf":
             meta, ts = dense.read_gguf(staged, inspect_only=True)

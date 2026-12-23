@@ -28,6 +28,11 @@ class Mode:
 
 
 MODES = {
+    "q4dense": Mode(
+        "Dense Mixed · Qwen4",
+        "Для Strata · Оставьте исходный GGUF и папку mixed рядом",
+        experimental=True,
+    ),
     "dense": Mode("Dense Mixed", "Q5_K · Q6_K · Q8_0 · F32   /   Профиль Qwen3 v1"),
     "q5_k_m": Mode("Q5_K_M", "Стандартный профиль llama.cpp для текста"),
     "q8_0": Mode("Q8_0", "Восьмибитные веса для llama.cpp"),
@@ -235,6 +240,20 @@ def gguf_model(p):
 
     if any(k.startswith("comfy.gguf.quant.") for k in meta):
         return model(arch + " · Comfy Q8_CR", ["repack"])
+    if arch == "qwen4exp":
+        from engines.qwen4_dense import header_size, layout
+
+        try:
+            rows, size = layout(meta, ts)
+        except (KeyError, ValueError):
+            return model(
+                "Qwen4",
+                [],
+                note="Для Dense Mixed нужен подготовленный trunk40 UD-IQ4_XS.",
+            )
+        return model(
+            "Qwen4-35B-A3B · MoE", ["q4dense"], exact=header_size(meta, rows) + size
+        )
     name = {"gemma4": "Gemma 4", "qwen3": "Qwen3"}.get(arch, arch)
     if any(t[2] not in (0, 1, 30) for t in ts):
         return model(
