@@ -1,6 +1,6 @@
 # Attribution
 
-**English** · [Русский](NOTICE.ru.md) · [Home](README.md)
+**English** · [Русский](https://github.com/Lotargo/sm75-quant-lab/blob/main/NOTICE.ru.md) · [Home](https://github.com/Lotargo/sm75-quant-lab/blob/main/README.md)
 
 SM75 Quant Lab developed the direct source-checkpoint conversion tools, reconstruction and payload verification, and the additional CUDA specializations. The converter uses ConvRot primitives from comfy-kitchen. The CUDA specializations use PyTorch's Memory Efficient Attention templates and NVIDIA CUTLASS. Download these separate upstream dependencies at their specified versions. No upstream template or model weight is vendored.
 
