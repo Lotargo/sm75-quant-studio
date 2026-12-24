@@ -70,6 +70,7 @@ def check_quant(tmp):
         else:
             raise AssertionError("Existing output was not protected")
     check_scaled_krea(tmp, names)
+    check_bake_lora(tmp, names)
     src = tmp / "wan.safetensors"
     w = {
         f"blocks.{i}.self_attn.q.weight": torch.randn(16, 256, dtype=torch.float16)
@@ -189,6 +190,185 @@ def check_q8cr(tmp):
         )
 
 
+def check_bake_lora(tmp, names):
+    base = {name: torch.randn(16, 256, dtype=torch.bfloat16) for name in names}
+    base["time_embed.linear_1.weight"] = torch.randn(16, 32, dtype=torch.bfloat16)
+    base_path = tmp / "krea-lora-base.safetensors"
+    save_file(base, str(base_path))
+
+    lora_targets = [names[0], names[17], "time_embed.linear_1.weight"]
+    lora = {}
+    expected = {k: v.float().clone() for k, v in base.items()}
+    strength = 0.75
+    rank = 4
+    alpha = 2.0
+    for target in lora_targets:
+        w = base[target].float()
+        down = torch.randn(rank, w.shape[1], dtype=torch.float32) * 0.05
+        up = torch.randn(w.shape[0], rank, dtype=torch.float32) * 0.05
+        prefix = f"diffusion_model.{target.removesuffix('.weight')}"
+        lora[prefix + ".lora_down.weight"] = down
+        lora[prefix + ".lora_up.weight"] = up
+        lora[prefix + ".alpha"] = torch.tensor(alpha, dtype=torch.float32)
+        expected[target] = w + (strength * (alpha / rank)) * (up @ down)
+
+    lora_path = tmp / "test-lora.safetensors"
+    save_file(lora, str(lora_path))
+    merged_path = tmp / "krea-lora-merged.safetensors"
+    save_file(expected, str(merged_path))
+
+    for mode in ("int8", "w4a4"):
+        baked_out = tmp / f"krea-baked-{mode}.safetensors"
+        ref_out = tmp / f"krea-ref-{mode}.safetensors"
+        info = convert(
+            base_path,
+            baked_out,
+            "krea2",
+            mode,
+            "cuda",
+            bake_lora=lora_path,
+            lora_strength=strength,
+        )
+        assert info["merged_layers"] == len(lora_targets)
+        assert info["baked_lora"] == lora_path.name
+        convert(merged_path, ref_out, "krea2", mode, "cuda")
+        with (
+            safe_open(str(baked_out), framework="pt") as actual,
+            safe_open(str(ref_out), framework="pt") as ref,
+        ):
+            assert set(actual.keys()) == set(ref.keys())
+            for k in actual.keys():
+                if k.endswith(".weight") or k.endswith("_scale"):
+                    torch.testing.assert_close(
+                        actual.get_tensor(k), ref.get_tensor(k), atol=1e-5, rtol=1e-5
+                    )
+                else:
+                    assert torch.equal(actual.get_tensor(k), ref.get_tensor(k))
+
+    # Verify metadata lora_alpha/lora_rank fallback when no per-layer .alpha tensor is present.
+    meta_lora_path = tmp / "test-meta-lora.safetensors"
+    meta_lora = {k: v for k, v in lora.items() if not k.endswith(".alpha")}
+    save_file(
+        meta_lora,
+        str(meta_lora_path),
+        metadata={"lora_alpha": "2", "lora_rank": "4"},
+    )
+    meta_out = tmp / "krea-meta-baked-int8.safetensors"
+    info_meta = convert(
+        base_path,
+        meta_out,
+        "krea2",
+        "int8",
+        "cuda",
+        bake_lora=meta_lora_path,
+        lora_strength=strength,
+    )
+    assert info_meta["merged_layers"] == len(lora_targets)
+    with (
+        safe_open(str(meta_out), framework="pt") as actual,
+        safe_open(str(tmp / "krea-baked-int8.safetensors"), framework="pt") as ref,
+    ):
+        assert all(torch.equal(actual.get_tensor(k), ref.get_tensor(k)) for k in ref.keys())
+    print("LoRA baking (per-layer alpha + metadata alpha/rank) verified")
+
+
+def check_encoder_direct(tmp):
+    projs = (
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+    )
+    w_bf16 = {
+        f"model.language_model.layers.{layer}.{proj}.weight": torch.randn(
+            4, 256, dtype=torch.bfloat16
+        )
+        for layer in range(36)
+        for proj in projs
+    }
+    w_bf16["model.language_model.embed_tokens.weight"] = torch.zeros(
+        (151936, 2560), dtype=torch.bfloat16
+    )
+    w_bf16["model.language_model.norm.weight"] = torch.ones(4, dtype=torch.bfloat16)
+    w_bf16["model.visual.test.weight"] = torch.randn(4, 4, dtype=torch.bfloat16)
+
+    src_bf16 = tmp / "qwen3vl-bf16.safetensors"
+    save_file(w_bf16, str(src_bf16))
+
+    # W4A4 must be explicitly rejected for Qwen3-VL.
+    bad_out = tmp / "qwen3vl-w4a4.safetensors"
+    res = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "engines/convert_encoder.py"),
+            str(src_bf16),
+            str(bad_out),
+            "--format",
+            "w4a4",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0 and not bad_out.exists()
+    assert "23.74%" in res.stderr and "53.36%" in res.stderr and "95.72%" in res.stderr
+
+    # Direct BF16 -> INT8 with key normalization.
+    dst_bf16 = tmp / "qwen3vl-bf16-int8.safetensors"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "engines/convert_encoder.py"),
+            str(src_bf16),
+            str(dst_bf16),
+            "--device",
+            "cpu",
+        ],
+        check=True,
+    )
+    with safe_open(str(dst_bf16), framework="pt") as f:
+        keys = set(f.keys())
+        assert "model.embed_tokens.weight" in keys
+        assert "model.language_model.embed_tokens.weight" not in keys
+        assert f.get_slice("model.layers.0.self_attn.q_proj.weight").get_dtype() == "I8"
+        assert f.get_slice("model.visual.test.weight").get_dtype() == "BF16"
+        assert f.get_slice("model.embed_tokens.weight").get_dtype() == "BF16"
+        assert len([k for k in keys if k.endswith(".comfy_quant")]) == 252
+    src_bf16.unlink()
+    dst_bf16.unlink()
+
+    # Direct FP32 -> INT8 with --keep-f32-embed (F32 embed/norms, BF16 vision).
+    w_f32 = {k: v.float() for k, v in w_bf16.items()}
+    del w_bf16
+    src_f32 = tmp / "qwen3vl-fp32.safetensors"
+    save_file(w_f32, str(src_f32))
+    del w_f32
+    dst_f32 = tmp / "qwen3vl-fp32-int8.safetensors"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "engines/convert_encoder.py"),
+            str(src_f32),
+            str(dst_f32),
+            "--keep-f32-embed",
+            "--device",
+            "cpu",
+        ],
+        check=True,
+    )
+    with safe_open(str(dst_f32), framework="pt") as f:
+        assert f.get_slice("model.layers.0.self_attn.q_proj.weight").get_dtype() == "I8"
+        assert f.get_slice("model.embed_tokens.weight").get_dtype() == "F32"
+        assert f.get_slice("model.norm.weight").get_dtype() == "F32"
+        assert f.get_slice("model.visual.test.weight").get_dtype() == "BF16"
+    src_f32.unlink()
+    dst_f32.unlink()
+    print("Direct BF16/FP32 encoder conversion and W4A4 rejection verified")
+
+
 def check_encoder(tmp):
     src = tmp / "qwen.safetensors"
     w = {}
@@ -224,4 +404,5 @@ if __name__ == "__main__":
         check_quant(root)
         check_q8cr(root)
         check_encoder(root)
+        check_encoder_direct(root)
     print("All conversion smoke tests passed")

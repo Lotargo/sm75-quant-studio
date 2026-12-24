@@ -3,6 +3,7 @@
 Uses comfy-kitchen's implementation for W4A4 and its normalized Walsh-Hadamard
 transform for INT8, then streams a native ComfyUI safetensors state dict.
 The optional scaled FP8 route accepts the verified Krea 2 E4M3FN schema.
+Optional --bake-lora stream-merges a ComfyUI LoRA in FP32 before quantization.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -143,6 +145,64 @@ def scaled_krea_sources(source, names, model_info):
     return weights, scales
 
 
+def build_lora_map(lora_path: Path):
+    """Parse ComfyUI LoRA keys (lora_down/lora_up + optional alpha) into base weight names."""
+    header = source_header(lora_path)
+    meta = header.pop("__metadata__", {})
+    meta_alpha = None
+    for alpha_key in ("lora_alpha", "ss_network_alpha"):
+        raw = meta.get(alpha_key)
+        if raw is not None:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid LoRA metadata {alpha_key}={raw!r}") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid LoRA metadata {alpha_key}={raw!r}")
+            meta_alpha = value
+            break
+    meta_rank = None
+    for rank_key in ("lora_rank", "ss_network_dim"):
+        raw = meta.get(rank_key)
+        if raw is not None:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid LoRA metadata {rank_key}={raw!r}") from exc
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Invalid LoRA metadata {rank_key}={raw!r}")
+            meta_rank = value
+            break
+
+    pairs: dict[str, dict[str, str]] = {}
+    for key in header:
+        normalized = key
+        for prefix in ("model.diffusion_model.", "diffusion_model."):
+            if normalized.startswith(prefix):
+                normalized = normalized.removeprefix(prefix)
+                break
+        if normalized.endswith(".lora_down.weight"):
+            base = normalized.removesuffix(".lora_down.weight") + ".weight"
+            pairs.setdefault(base, {})["down"] = key
+        elif normalized.endswith(".lora_up.weight"):
+            base = normalized.removesuffix(".lora_up.weight") + ".weight"
+            pairs.setdefault(base, {})["up"] = key
+        elif normalized.endswith(".alpha"):
+            base = normalized.removesuffix(".alpha") + ".weight"
+            pairs.setdefault(base, {})["alpha"] = key
+        else:
+            raise ValueError(f"Unsupported LoRA key: {key}")
+
+    if not pairs:
+        raise ValueError("LoRA file contains no lora_down/lora_up weight pairs")
+    resolved = {}
+    for base, entry in pairs.items():
+        if "down" not in entry or "up" not in entry:
+            raise ValueError(f"Incomplete LoRA pair for {base}")
+        resolved[base] = (entry["down"], entry["up"], entry.get("alpha"))
+    return resolved, meta_alpha, meta_rank
+
+
 def convert(
     source: Path,
     target: Path,
@@ -151,8 +211,10 @@ def convert(
     device: str,
     *,
     scaled_fp8: bool = False,
+    bake_lora: Path | None = None,
+    lora_strength: float = 1.0,
 ):
-    import comfy_kitchen.backends.cuda as ck
+    import comfy_kitchen as ck
 
     if not __debug__:
         raise RuntimeError("Run with Python assertions enabled")
@@ -162,6 +224,8 @@ def convert(
         raise ValueError("WAN W4A4 has not been validated; select int8")
     if scaled_fp8 and architecture != "krea2":
         raise ValueError("The scaled FP8 route supports the checked Krea 2 layout")
+    if not math.isfinite(lora_strength):
+        raise ValueError(f"Invalid lora_strength: {lora_strength}")
     source_info = source_header(source)
     model_info = {k: v for k, v in source_info.items() if k != "__metadata__"}
     if not model_info:
@@ -186,6 +250,17 @@ def convert(
     scales = {}
     if scaled_fp8:
         names, scales = scaled_krea_sources(source, names, model_info)
+    lora_map = {}
+    lora_meta_alpha = None
+    lora_meta_rank = None
+    if bake_lora is not None:
+        bake_lora = Path(bake_lora)
+        lora_map, lora_meta_alpha, lora_meta_rank = build_lora_map(bake_lora)
+        missing = set(lora_map) - set(names)
+        if missing:
+            raise ValueError(
+                f"LoRA targets missing in base model: {sorted(missing)[:10]}"
+            )
     fields = {}
     configs = {}
     for key, original in names.items():
@@ -232,6 +307,9 @@ def convert(
     }
     if scaled_fp8:
         metadata["source_quantization"] = "scaled_fp8_e4m3fn_dequantized_fp32"
+    if bake_lora is not None:
+        metadata["baked_lora"] = bake_lora.name
+        metadata["baked_lora_strength"] = str(lora_strength)
     header = {"__metadata__": metadata}
     position = 0
     for name, field in fields.items():
@@ -245,11 +323,17 @@ def convert(
     raw_header += b" " * ((-(8 + len(raw_header))) % 64)
     digest = hashlib.sha256()
     n_quant = 0
-    with (
-        safe_open(str(source), framework="pt", device="cpu") as src,
-        stage.open("xb") as out,
-        torch.inference_mode(),
-    ):
+    n_merged = 0
+    from contextlib import ExitStack
+
+    with ExitStack() as stack, torch.inference_mode():
+        src = stack.enter_context(safe_open(str(source), framework="pt", device="cpu"))
+        lor = (
+            stack.enter_context(safe_open(str(bake_lora), framework="pt", device="cpu"))
+            if bake_lora is not None
+            else None
+        )
+        out = stack.enter_context(stage.open("xb"))
         out.write(struct.pack("<Q", len(raw_header)))
         out.write(raw_header)
 
@@ -265,6 +349,39 @@ def convert(
             w = src.get_tensor(original).float()
             if name in scales:
                 w.mul_(scales[name])
+            if lor is not None and name in lora_map:
+                w = w.to(device)
+                down_key, up_key, alpha_key = lora_map[name]
+                down = lor.get_tensor(down_key).to(device=device, dtype=torch.float32)
+                up = lor.get_tensor(up_key).to(device=device, dtype=torch.float32)
+                if (
+                    down.ndim != 2
+                    or up.ndim != 2
+                    or down.shape[1] != w.shape[1]
+                    or up.shape[0] != w.shape[0]
+                    or down.shape[0] != up.shape[1]
+                ):
+                    raise ValueError(
+                        f"LoRA shape mismatch for {name}: base={tuple(w.shape)} "
+                        f"down={tuple(down.shape)} up={tuple(up.shape)}"
+                    )
+                rank = float(down.shape[0])
+                if alpha_key is not None:
+                    alpha_tensor = lor.get_tensor(alpha_key).float()
+                    if alpha_tensor.numel() != 1:
+                        raise ValueError(f"Non-scalar LoRA alpha for {name}")
+                    alpha_value = float(alpha_tensor.item())
+                    if not math.isfinite(alpha_value) or alpha_value <= 0:
+                        raise ValueError(f"Invalid LoRA alpha for {name}: {alpha_value}")
+                    scale = lora_strength * (alpha_value / rank)
+                elif lora_meta_alpha is not None:
+                    denom = lora_meta_rank if lora_meta_rank is not None else rank
+                    scale = lora_strength * (lora_meta_alpha / denom)
+                else:
+                    scale = lora_strength
+                w.addmm_(up, down, beta=1.0, alpha=scale)
+                del down, up
+                n_merged += 1
             if not torch.isfinite(w).all().item():
                 raise ValueError(f"Nonfinite source: {name}")
             if name in configs:
@@ -296,6 +413,8 @@ def convert(
             del w
         out.flush()
         os.fsync(out.fileno())
+    if bake_lora is not None and n_merged != len(lora_map):
+        raise RuntimeError(f"Merged {n_merged}/{len(lora_map)} LoRA layers")
     # Read the complete staged payload and validate safetensors metadata.
     with stage.open("rb") as handle:
         size = struct.unpack("<Q", handle.read(8))[0]
@@ -327,6 +446,10 @@ def convert(
     }
     if scaled_fp8:
         result["scaled_fp8_matrices"] = len(scales)
+    if bake_lora is not None:
+        result["baked_lora"] = bake_lora.name
+        result["baked_lora_strength"] = lora_strength
+        result["merged_layers"] = n_merged
     return result
 
 
@@ -341,6 +464,18 @@ def main():
         action="store_true",
         help="Restore the verified scaled E4M3FN Krea 2 weights to FP32 before ConvRot",
     )
+    parser.add_argument(
+        "--bake-lora",
+        type=Path,
+        default=None,
+        help="Optional ComfyUI LoRA safetensors to stream-merge in FP32 before quantization",
+    )
+    parser.add_argument(
+        "--lora-strength",
+        type=float,
+        default=1.0,
+        help="Multiplier applied when merging --bake-lora (default: 1.0)",
+    )
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     print(
@@ -352,6 +487,8 @@ def main():
                 args.format,
                 args.device,
                 scaled_fp8=args.scaled_fp8,
+                bake_lora=args.bake_lora,
+                lora_strength=args.lora_strength,
             ),
             indent=2,
         )

@@ -69,7 +69,20 @@ def run(args, log):
         )
 
 
-def materialize(m, key, dst, tmp, home, threads, log, profile):
+def materialize(
+    m,
+    key,
+    dst,
+    tmp,
+    home,
+    threads,
+    log,
+    profile,
+    *,
+    keep_f32_embed=False,
+    bake_lora=None,
+    lora_strength=1.0,
+):
     os.environ["SM75_HOME"] = str(home)
     src = m.path
     if key == "q4dense":
@@ -111,22 +124,24 @@ def materialize(m, key, dst, tmp, home, threads, log, profile):
                 return
         run([NATIVE / "llama-quantize.exe", weights, dst, key.upper(), threads], log)
     else:
-        run(
-            [
-                py,
-                "-X",
-                "utf8",
-                "-u",
-                ROOT / "engines/advanced.py",
-                src,
-                dst,
-                m.arch,
-                key,
-                int(m.scaled),
-                tmp,
-            ],
-            log,
-        )
+        cmd = [
+            py,
+            "-X",
+            "utf8",
+            "-u",
+            ROOT / "engines/advanced.py",
+            src,
+            dst,
+            m.arch,
+            key,
+            int(m.scaled),
+            tmp,
+        ]
+        if keep_f32_embed:
+            cmd.append("--keep-f32-embed")
+        if bake_lora is not None:
+            cmd.extend(["--bake-lora", str(bake_lora), "--lora-strength", str(lora_strength)])
+        run(cmd, log)
 
 
 def validate_output(m, key, dst, home):
@@ -170,16 +185,54 @@ def validate_output(m, key, dst, home):
 
 
 def convert(
-    source, key, dst, tmp, home=ROOT, threads=4, log=None, profile=dense.PROFILE
+    source,
+    key,
+    dst,
+    tmp,
+    home=ROOT,
+    threads=4,
+    log=None,
+    profile=dense.PROFILE,
+    *,
+    keep_f32_embed=False,
+    bake_lora=None,
+    lora_strength=1.0,
 ):
     start = time.monotonic()
     m = inspect(source)
     validate_output(m, key, dst, home)
     check(1 <= threads <= 32, "Допустимо от 1 до 32 потоков")
+    if keep_f32_embed:
+        check(
+            key == "encoder" and not m.scaled,
+            "--keep-f32-embed доступен только для прямых BF16/FP32 энкодеров Qwen3-VL",
+        )
+    if bake_lora is not None:
+        check(
+            m.arch in ("krea2", "wan") and key in ("int8", "w4a4"),
+            "--bake-lora доступен только для диффузионных моделей Krea 2 / WAN в INT8 или W4A4",
+        )
+        lora_path = Path(bake_lora)
+        check(
+            lora_path.is_file() and lora_path.suffix.lower() == ".safetensors",
+            "Файл --bake-lora должен быть существующим .safetensors",
+        )
     staged = tmp / ("model." + MODES[key].ext)
     report = dst.with_suffix(".json")
     print(m.title, "/", MODES[key].title, flush=True)
-    materialize(m, key, staged, tmp, home, threads, log, profile)
+    materialize(
+        m,
+        key,
+        staged,
+        tmp,
+        home,
+        threads,
+        log,
+        profile,
+        keep_f32_embed=keep_f32_embed,
+        bake_lora=bake_lora,
+        lora_strength=lora_strength,
+    )
     print("Проверка результата…", flush=True)
     check(staged.is_file() and staged.stat().st_size > 8, "Нет выходного файла")
     if key in ("dense", "q4dense"):
@@ -280,6 +333,9 @@ def worker(job):
                 j["threads"],
                 log,
                 Path(j["profile"]),
+                keep_f32_embed=bool(j.get("keep_f32_embed", False)),
+                bake_lora=j.get("bake_lora"),
+                lora_strength=float(j.get("lora_strength", 1.0)),
             )
         except BaseException as e:
             traceback.print_exc()
@@ -299,6 +355,9 @@ def cli():
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--profile", type=Path, default=dense.PROFILE)
     p.add_argument("--home", type=Path, default=ROOT)
+    p.add_argument("--keep-f32-embed", action="store_true")
+    p.add_argument("--bake-lora", type=Path, default=None)
+    p.add_argument("--lora-strength", type=float, default=1.0)
     a = p.parse_args()
     m = inspect(a.source)
     print(m.title, m.kind, m.count, m.size, m.modes, m.note, flush=True)
@@ -313,6 +372,9 @@ def cli():
                 a.home.resolve(),
                 a.threads,
                 profile=a.profile,
+                keep_f32_embed=a.keep_f32_embed,
+                bake_lora=a.bake_lora,
+                lora_strength=a.lora_strength,
             )
 
 

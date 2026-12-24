@@ -1,11 +1,16 @@
 """Model identification from bounded headers. No inference or checkpoint code."""
 
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from engines import dense as d
+
+QWEN3VL_LINEAR = re.compile(
+    r"model\.layers\.\d+\.(?:self_attn\.(?:q|k|v|o)_proj|mlp\.(?:gate|up|down)_proj)\.weight"
+)
 
 ROOT = (
     Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -47,7 +52,9 @@ MODES = {
         True,
     ),
     "encoder": Mode(
-        "INT8 ConvRot", "Текстовый энкодер. Визуальные веса сохраняются.", SAFE
+        "INT8 ConvRot",
+        "Текстовый энкодер (BF16 / FP32 / FP8). Зрение сохраняется.",
+        SAFE,
     ),
     "repack": Mode(
         "Перепаковка Q8_CR", "Перенос кодов и масштабов без переквантования", SAFE
@@ -193,25 +200,52 @@ def raw_model(p):
         return model(
             "wan", "WAN 2.2 · 5B" if valid else "WAN", ["int8"] if valid else []
         )
-    if any("visual." in k or "vision." in k for k in h) and shape(
-        "model.embed_tokens.weight"
-    ):
-        width = shape("model.embed_tokens.weight")[-1]
-        ok = (
-            shape("model.embed_tokens.weight") == [151936, 2560]
-            and len(meta) == 252
+    vl_h = {k.replace("model.language_model.", "model."): v for k, v in h.items()}
+    if any("visual." in k or "vision." in k for k in vl_h) and vl_h.get(
+        "model.embed_tokens.weight", {}
+    ).get("shape"):
+        embed_shape = vl_h["model.embed_tokens.weight"]["shape"]
+        width = embed_shape[-1]
+        vl_meta = [k for k in vl_h if k.endswith(".comfy_quant")]
+        ok_fp8 = (
+            embed_shape == [151936, 2560]
+            and len(vl_meta) == 252
             and all(
                 k.startswith("model.layers.")
-                and h.get(k.removesuffix("comfy_quant") + "weight", {}).get("dtype")
+                and vl_h.get(k.removesuffix("comfy_quant") + "weight", {}).get("dtype")
                 == "F8_E4M3"
-                for k in meta
+                for k in vl_meta
             )
         )
+        vl_lin = [
+            k
+            for k, v in vl_h.items()
+            if QWEN3VL_LINEAR.fullmatch(k)
+            and v["dtype"] in {"BF16", "F16", "F32"}
+            and len(v["shape"]) == 2
+            and v["shape"][1] % 256 == 0
+        ]
+        ok_direct = (
+            embed_shape == [151936, 2560]
+            and not vl_meta
+            and len(vl_lin) == 252
+            and all(v["dtype"] in {"BF16", "F16", "F32"} for v in vl_h.values())
+        )
+        ok = ok_fp8 or ok_direct
+        suffix = ""
+        if ok_fp8:
+            suffix = " · FP8 scaled"
+        elif ok_direct:
+            dtypes = sorted({vl_h[k]["dtype"] for k in vl_lin})
+            suffix = f" · {'/'.join(dtypes)}"
         return model(
             "vl",
-            "Qwen3-VL · " + {2560: "4B", 4096: "8B"}.get(width, "энкодер"),
+            "Qwen3-VL · " + {2560: "4B", 4096: "8B"}.get(width, "энкодер") + suffix,
             ["encoder"] if ok else [],
-            note="" if ok else "Профиль энкодера рассчитан на Qwen3-VL 4B FP8 scaled.",
+            scaled=ok_fp8,
+            note=""
+            if ok
+            else "Профиль энкодера рассчитан на Qwen3-VL 4B (BF16, FP32 или FP8 scaled).",
         )
     if "model.layers.0.self_attn.q_proj.weight" in h:
         return model(

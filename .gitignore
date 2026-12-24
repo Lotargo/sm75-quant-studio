@@ -8,6 +8,7 @@ __pycache__/
 *.pyc
 *.gguf
 *.safetensors
+*.safetensors.partial
 *.dll
 *.pyd
 *.exe
@@ -15,3 +16,13 @@ __pycache__/
 *.log
 *.spec
 .env*
+
+# Local notes and assistant workspace files
+/notes/
+*.local.md
+*.notes.md
+TODO*.md
+tomorrow_*.md
+.claude/
+.codex/
+.gemini/

@@ -77,6 +77,80 @@ class StudioTests(unittest.TestCase):
             convert(self.src, "tq", self.out, self.stage)
         self.assertFalse(self.out.exists())
 
+    def test_detect_qwen3vl_direct(self):
+        projs = (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+        )
+        header = {}
+        offset = 0
+        for layer in range(36):
+            for proj in projs:
+                name = f"model.language_model.layers.{layer}.{proj}.weight"
+                header[name] = {
+                    "dtype": "BF16",
+                    "shape": [1, 256],
+                    "data_offsets": [offset, offset + 512],
+                }
+                offset += 512
+        # Place embed_tokens at [151936, 2560] only in header validation? No, safefile checks size.
+        # Write a small real zero payload for a valid BF16 check? Skip 778 MB in unit test;
+        # instead verify raw_model metadata via a patched safefile header.
+        header["model.language_model.embed_tokens.weight"] = {
+            "dtype": "BF16",
+            "shape": [151936, 2560],
+            "data_offsets": [offset, offset + 151936 * 2560 * 2],
+        }
+        offset += 151936 * 2560 * 2
+        header["model.visual.patch_embed.weight"] = {
+            "dtype": "BF16",
+            "shape": [1, 256],
+            "data_offsets": [offset, offset + 512],
+        }
+        f = self.root / "qwen3vl_bf16.safetensors"
+        f.write_bytes(b"x")
+        with patch("catalog.safefile", return_value=header):
+            m = inspect(f)
+        self.assertEqual(m.arch, "vl")
+        self.assertEqual(m.modes, ["encoder"])
+        self.assertFalse(m.scaled)
+        self.assertIn("BF16", m.title)
+
+        header_f32 = {
+            k: {**v, "dtype": "F32"} for k, v in header.items()
+        }
+        with patch("catalog.safefile", return_value=header_f32):
+            m_f32 = inspect(f)
+        self.assertEqual(m_f32.arch, "vl")
+        self.assertEqual(m_f32.modes, ["encoder"])
+        self.assertFalse(m_f32.scaled)
+        self.assertIn("F32", m_f32.title)
+
+    def test_reject_new_flags_wrong_mode(self):
+        with self.assertRaises(ValueError):
+            convert(
+                self.src,
+                "dense",
+                self.out,
+                self.stage,
+                keep_f32_embed=True,
+            )
+        lora = self.root / "dummy.safetensors"
+        lora.write_bytes(b"x")
+        with self.assertRaises(ValueError):
+            convert(
+                self.src,
+                "dense",
+                self.out,
+                self.stage,
+                bake_lora=lora,
+            )
+
     def test_preserve_sidecar(self):
         f = self.out.with_suffix(".json")
         f.write_text("keep")

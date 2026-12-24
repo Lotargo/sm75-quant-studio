@@ -1,50 +1,87 @@
 # SM75 Quant Studio
 
-Графический конвертер для Windows x64. Работает локально. Перетащите папку Hugging Face, файл safetensors или GGUF в окно, выберите метод и проверьте путь записи. Можно также перетащить файл на EXE. Программа определяет семейство по конфигурации, заголовку и структуре тензоров. Имя файла для распознавания не требуется.
+**Русский** · [English](README.en.md) · [Проверки](VALIDATION.md) · [Лицензия Apache-2.0](LICENSE) · [Уведомления](NOTICE.md) · [Бенчмарки](https://github.com/Lotargo/sm75-quant-lab)
+
+Локальный графический и консольный конвертер весов для **Windows x64**, ориентированный на видеокарты **NVIDIA Turing (SM75, 8 ГиБ VRAM)** и совместимые среды `llama.cpp` / `ComfyUI`.
+
+Перетащите папку Hugging Face, файл `.safetensors` или `.gguf` в окно (или прямо на EXE), выберите метод и проверьте путь сохранения. Приложение определяет архитектуру по конфигурации, заголовку и структуре тензоров, не опираясь на имя файла.
 
 ![Окно приложения](studio.png)
 
-## Начало работы
+## Возможности
 
-1. Распакуйте весь архив в доступную для записи папку. Запустите **SM75 Quant Studio.exe**. Оставьте папки `_internal`, `profiles`, `engines` и `work` рядом с ним.
-2. Выберите источник. Для многотомной модели Hugging Face нужны все части, индекс, конфигурация и токенизатор. Сохраняйте исходное имя папки для воспроизводимости метаданных.
-3. Выберите метод. Для Dense Mixed на Qwen3 программа рассчитает размер до запуска. В настройках можно выбрать собственный [профиль](profiles/qwen3-dense-v1.json), число потоков CPU и папку среды для дополнительных методов.
-4. Нажмите «Конвертировать». Программа создаст модель и рядом JSON с SHA-256, временем и размерами. Она не перезаписывает существующие файлы. Подробности и ошибки доступны в журнале.
+- **Единый конвейер с проверками:** каждый файл пишется через временную стадию, проходит проверку заголовка, типов/форм и контрольной суммы `SHA-256`, а рядом сохраняется JSON-отчёт. Существующие файлы не перезаписываются.
+- **Прямой импорт без лишнего переквантования:**
+  - `Qwen3-VL 4B`: прямой вход `BF16`, `FP32` и `FP8 scaled` -> `INT8 ConvRot` с нормализацией ключей `model.language_model.* -> model.*`. Опция `--keep-f32-embed` оставляет `embed_tokens` и невизуальные нормы в `F32`, переводя визуальную башню в `BF16`. Режим `W4A4` для `Qwen3-VL` намеренно заблокирован (ошибка весов `23.74%`, кондиционирования `53.36%` на 7 блоках и `95.72%` на tap 5).
+  - `Krea 2` и `WAN 2.2`: опция `--bake-lora` с `--lora-strength` потоково сливает ComfyUI LoRA (`lora_down`/`lora_up`, поддержка `.alpha` и метаданных `alpha`/`rank`) в `FP32` прямо перед квантованием в `W4A4` / `INT8 ConvRot`, убирая патчи `lowvram` во время генерации.
+- **Честные ограничения:** экспериментальные и неподтверждённые маршруты помечаются явно; неизвестные архитектуры и повторное квантование обычных GGUF отклоняются.
 
-Готовая сборка содержит движок Dense и CPU-утилиту llama-quantize. Без отдельного Python доступны Dense Mixed из HF и GGUF, а также Q5_K_M и Q8_0 из исходных GGUF. Для остальных путей нужна среда ниже. Веса моделей в поставку не входят.
+## Поддержка моделей
 
-## Поддержка
-
-| Вход | Результат | Ограничения |
+| Вход | Выход | Примечания |
 |---|---|---|
-| Qwen4-35B-A3B, trunk40 UD-IQ4_XS | Dense Mixed для Strata | Нужны отдельно подготовленные BF16 и исходная модель |
-| Плотная Qwen3, HF или GGUF | Dense Mixed GGUF | Стандартная конфигурация, BF16, F16 или F32. Для HF нужен штатный токенизатор |
-| Плотная Qwen3 или Gemma 4 | Q5_K_M или Q8_0 GGUF | Стандартные профили llama.cpp. При прямом импорте HF записывается временный BF16 GGUF |
-| Gemma 4 с vision, HF | Отдельный проектор BF16 | Режим mmproj, необходимы файлы препроцессора. Проверка на полной Gemma 4 31B ещё не выполнена |
-| Qwen3-4B и Qwen3-4B-Instruct-2507 | INT8 CR, W4A4 CR в safetensors | Только проверенные исходные BF16 по SHA-256. Нужен совместимый загрузчик ConvRot. На Instruct W4A4 прошёл 1 из 12 прежних тестов |
-| Krea 2 | INT8 CR, W4A4 CR в safetensors | 256 линейных матриц. Поддерживается проверенный вариант BackTo2K с 224 масштабами FP8 |
-| WAN 2.2 TI2V 5B | INT8 CR в safetensors | 306 матриц. Требуются отдельные веса диффузионной модели |
-| Энкодер Qwen3-VL 4B scaled FP8 | INT8 CR в safetensors | 252 матрицы, ширина 2560. Визуальные тензоры сохраняются |
-| ComfyUI GGUF с метаданными Q8_CR | Native INT8 в safetensors | Перепаковка без повторного квантования |
-| Qwen3-4B и Instruct-2507 | Экспериментальные TQ6/7 | Базовая модель с INT8 CR attention в safetensors, Instruct в специальном GGUF. Для инференса нужны соответствующие загрузчики |
+| `Qwen4-35B-A3B` (`trunk40 UD-IQ4_XS`) | Dense Mixed для Strata | Нужны подготовленные BF16 (`engines/qwen4_source.py`) и исходный trunk |
+| Плотная `Qwen3` (HF или GGUF) | Dense Mixed GGUF | `BF16`, `F16` или `F32`; для HF нужен штатный токенизатор |
+| Плотная `Qwen3` или `Gemma 4` | `Q5_K_M` или `Q8_0` GGUF | Стандартные профили `llama.cpp` |
+| `Gemma 4` с vision (HF) | Проектор `BF16` (`mmproj`) | Нужны файлы препроцессора; полная `Gemma 4 31B` ещё не проверена |
+| `Qwen3-4B` и `Qwen3-4B-Instruct-2507` | `INT8 CR`, `W4A4 CR` (`safetensors`) | Проверенные исходные BF16 по SHA-256; на `Instruct` W4A4 прошёл `1/12` тестов |
+| `Krea 2` (256 линейных матриц) | `INT8 CR`, `W4A4 CR` (`safetensors`) | `BF16`/`FP16`/`F32`/`scaled FP8` (224 масштаба); опциональное запекание LoRA (`--bake-lora`) |
+| `WAN 2.2 TI2V 5B` (306 матриц) | `INT8 CR` (`safetensors`) | Отдельные веса диффузионной модели |
+| Энкодер `Qwen3-VL 4B` (`BF16`, `FP32`, `FP8 scaled`) | `INT8 CR` (`safetensors`) | 252 языковые матрицы; `--keep-f32-embed` для `FP32`; `W4A4` заблокирован |
+| ComfyUI GGUF (`Q8_CR`) | Native `INT8` (`safetensors`) | Перепаковка без повторного квантования |
+| `Qwen3-4B` и `Instruct-2507` | Экспериментальные `TQ6/7` | Требуются совместимые загрузчики и отдельная сборка CUDA |
 
-При неподдерживаемой архитектуре или повторном квантовании обычного GGUF программа блокирует запуск. W4A4 и TQ помечены как экспериментальные. Все профили фиксированы. Автоматический выбор точности для отдельных слоёв в эту версию не входит.
+## Начало работы (готовая сборка Windows)
 
-## Дополнительная среда
+1. Распакуйте весь архив в доступную для записи папку и запустите **SM75 Quant Studio.exe**. Оставьте `_internal`, `profiles`, `engines`, `licenses` и `work` рядом с ним.
+2. Выберите файл или полную папку модели Hugging Face (все шарды, индекс, `config.json`, токенизатор).
+3. Выберите метод. Для `Dense Mixed` на `Qwen3` итоговый размер рассчитывается до запуска. В «Настройках» можно указать собственный [профиль](profiles/qwen3-dense-v1.json), число потоков CPU и путь к среде конвертации.
+4. Нажмите «Конвертировать». Рядом с результатом сохранится JSON-отчёт с `SHA-256`, временем и размером.
 
-Для существующей установки в настройках укажите корень проекта, где есть `work/runtime/Scripts/python.exe` и `vendor/llama.cpp`. Используйте только свою доверенную среду. Для отдельной установки из архива нужны PowerShell 7.3+, Git, uv и Python 3.12 x64 с PyTorch. Проверено на PyTorch 2.12.1+cu130 для RTX 2070 Super. Для ConvRot на GPU нужна сборка с CUDA и поддержкой SM75. Импорт Qwen3-VL и перепаковка Q8_CR работают на CPU.
+Из коробки (без отдельного Python) работают `Dense Mixed` из HF и GGUF, а также `Q5_K_M` / `Q8_0` из исходных GGUF. Веса моделей в поставку не входят.
 
-В папке с EXE выполните команду, указав свой Python с PyTorch.
+## Дополнительная среда (ConvRot, Qwen3-VL, Q8_CR, TQ)
+
+Для расширенных путей укажите в «Настройках» корень установки, где есть `work/runtime/Scripts/python.exe` и `vendor/llama.cpp`. Для автономной установки из архива нужны PowerShell 7.3+, Git, `uv` и Python 3.12 x64 с PyTorch (проверено на `PyTorch 2.12.1+cu130` / `2.13.0+cu130` на RTX 2070 Super):
 
 ```powershell
 pwsh -NoProfile -File .\setup.ps1 -OnlyRuntime -Python "C:\path\to\python.exe"
 ```
 
-Сценарий установит Python-зависимости в отдельную среду с доступом к имеющемуся PyTorch. Для TQ добавьте `-Trellis`. Эта опция требует MSVC, CUDA Toolkit 13, загружает исходники Strata и Agention Gyro, а также первые 16 МиБ эталонного GGUF для чтения метаданных трансформации. Обычная конвертация не требует сети.
+Сценарий ставит зависимости в изолированное окружение поверх указанного PyTorch. Для экспериментального `TQ` добавьте `-Trellis` (потребуются MSVC и CUDA Toolkit 13). Обычная конвертация работает без сети.
 
-## Сборка из исходников
+## Использование из командной строки
 
-Нужны PowerShell 7.3+, Git, uv, CMake, Ninja и Visual Studio 2022 Community с C++. Если путь к Visual Studio отличается, измените его в сценариях сборки. Запускайте команды из корня проекта.
+Вызов без `--mode` проверяет модель и печатает совместимые методы без записи файлов:
+
+```powershell
+# Анализ и базовая конвертация Dense Mixed
+.\.venv\Scripts\python.exe convert.py "F:\models\Qwen3-4B-Instruct-2507"
+.\.venv\Scripts\python.exe convert.py "F:\models\Qwen3-4B-Instruct-2507" --mode dense --threads 4
+
+# Прямая конвертация Qwen3-VL 4B FP32 -> INT8 с сохранением embed_tokens и норм в F32
+.\work\runtime\Scripts\python.exe engines\convert_encoder.py qwen3vl_fp32.safetensors qwen3vl-INT8.safetensors --keep-f32-embed
+
+# Запекание ComfyUI LoRA в FP32 на GPU прямо перед квантованием Krea 2 в W4A4 ConvRot
+.\work\runtime\Scripts\python.exe engines\quantize.py moody_bf16.safetensors moody-4step-W4A4.safetensors --architecture krea2 --format w4a4 --bake-lora krea2_turbo_4step_comfyui.safetensors --lora-strength 1.0 --device cuda
+```
+
+Те же флаги `--keep-f32-embed`, `--bake-lora` и `--lora-strength` доступны и через диспетчер `convert.py`. Для проверки готового Dense-файла используйте `python engines/dense.py --verify model.gguf --expect-sha256 HASH` (сверка с [verification.json](profiles/verification.json) применима только для той же версии модели, имени папки и профиля).
+
+## Qwen4-35B-A3B в Strata
+
+Экспериментальный режим `Dense Mixed · Qwen4` принимает подготовленный `trunk40.gguf` (`UD-IQ4_XS`, 40 слоёв) из Strata и создаёт отдельный GGUF с плотными матрицами. Рядом с trunk нужна папка `mixed` с исходными BF16-матрицами из [официальной модели](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8):
+
+```powershell
+python engines/qwen4_source.py "D:\models\qwen4\mixed"
+python convert.py "D:\models\qwen4\trunk40.gguf" --mode q4dense --output "D:\models\qwen4\dense-mixed-v1.gguf"
+```
+
+Загрузчик скачивает только диапазоны 121 нужной матрицы (`1 730 150 400` байт) и проверяет их контрольные суммы. Полученный файл указывается в Strata через `--native-dense-gguf` и `--embd-gguf`, оставляя `--native` на исходном trunk. Подробности: 10 слоёв полного внимания и gate/up общего эксперта переводятся в `Q5_K`, входные эмбеддинги в `Q6_K`, остальные 780 тензоров копируются без переквантования.
+
+## Сборка из исходников и тесты
+
+Нужны PowerShell 7.3+, Git, `uv`, CMake, Ninja и Visual Studio 2022 Community (C++):
 
 ```powershell
 pwsh -NoProfile -File .\setup.ps1
@@ -52,41 +89,17 @@ pwsh -NoProfile -File .\setup.ps1
 pwsh -NoProfile -File .\package.ps1
 ```
 
-Добавьте `-Runtime` к setup.ps1 для расширенных методов. Опция `-Trellis` также устанавливает расширенную среду. Пакет приложения записывается в `dist/SM75 Quant Studio`. Внешняя среда и веса в него не копируются.
-
-## Командная строка и тесты
-
-Вызов без `--mode` выводит результат анализа без записи весов.
+Добавьте `-Runtime` к `setup.ps1` для расширенных методов (или `-Trellis` для TQ). Пакет записывается в `dist/SM75 Quant Studio`.
 
 ```powershell
-.\.venv\Scripts\python.exe convert.py "F:\models\Qwen3-4B-Instruct-2507"
-.\.venv\Scripts\python.exe convert.py "F:\models\Qwen3-4B-Instruct-2507" --mode dense --threads 4
-.\.venv\Scripts\python.exe -m unittest discover -s tests
+.\.venv\Scripts\python.exe -m unittest tests.test_dense tests.test_qwen4 tests.test_studio -v
 .\.venv\Scripts\python.exe -m tests.gui_smoke
-.\work\runtime\Scripts\python.exe tests/check_cuda.py
+.\work\runtime\Scripts\python.exe -u tests\check_cuda.py
 .\.venv\Scripts\python.exe -m tests.check_bundle "dist\SM75 Quant Studio\SM75 Quant Studio.exe" --cuda
 ```
 
-Для проверки ранее полученного Dense можно использовать `python engines/dense.py --verify model.gguf --expect-sha256 HASH`. Сверяйте с [контрольным файлом](profiles/verification.json) только для той же версии модели, имени папки и профиля. SHA-256 в отчёте служит для последующей сверки файла. Оценка качества ответов или изображений выполняется отдельно.
+## Лицензия и сторонние компоненты
 
-Условия использования зависимостей приведены в [NOTICE.md](NOTICE.md).
+Исходный код проекта распространяется под лицензией [Apache-2.0](LICENSE). Условия использования зависимостей (`llama.cpp`, `Qt`/`PySide6` LGPLv3/GPLv3, `Strata`, `Agention Gyro`, `sm75-quant-lab`) и динамически заменяемые библиотеки в `_internal` описаны в [NOTICE.md](NOTICE.md) и каталоге `licenses/`.
 
-## Qwen4-35B-A3B в Strata
-
-Экспериментальный режим Dense Mixed для конкретной сборки UD-IQ4_XS принимает подготовленный `trunk40.gguf` из Strata с 40 слоями. Он создаёт отдельный GGUF с плотными матрицами. Для работы модели по-прежнему нужны исходный trunk, pack, PLE и черновой слой MTP. Остальные архитектуры и другие заголовки GGUF этот профиль отклоняет.
-
-Рядом с trunk нужна папка `mixed` с BF16. Для её подготовки из [официальной модели](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) используется Python с пакетом requests. Из каталога программы выполните
-
-```powershell
-python engines/qwen4_source.py "D:\models\qwen4\mixed"
-```
-
-Загрузчик запрашивает только диапазоны 121 исходной матрицы из трёх файлов safetensors, всего 1 730 150 400 байт весов. Он проверяет контрольные суммы отдельных частей по локальному профилю. При повторном запуске пропускает уже проверенные блоки. Загрузка весов из интернета при конвертации отключена.
-
-Перетащите trunk в окно, выберите «Dense Mixed · Qwen4» и задайте новое имя. Из исходников доступен также запуск
-
-```powershell
-python convert.py "D:\models\qwen4\trunk40.gguf" --mode q4dense --output "D:\models\qwen4\dense-mixed-v1.gguf"
-```
-
-Укажите полученный файл в обоих параметрах Strata `--native-dense-gguf` и `--embd-gguf`. Параметр `--native` оставьте на исходном trunk. Веса Q, K, V и выходной проекции десяти слоёв полного внимания, а также gate и up общего эксперта во всех 40 слоях переводятся из BF16 в Q5_K. Входные эмбеддинги переводятся в Q6_K. Остальные 780 тензоров копируются без переквантования. 120 тензоров маршрутизируемых экспертов по-прежнему читаются из основной модели.
+Результаты измерений на RTX 2070 Super и облачных T4/L4 (включая прямое сравнение `Qwen3-VL` `BF16`/`FP32 -> INT8`, 6 VAE и запечённую 4-step `W4A4`) опубликованы в [sm75-quant-lab](https://github.com/Lotargo/sm75-quant-lab).
